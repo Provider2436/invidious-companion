@@ -1,7 +1,13 @@
 import { Hono } from "hono";
 import { companionRoutes, miscRoutes } from "./routes/index.ts";
 import { Innertube, Platform } from "youtubei.js";
-import { poTokenGenerate, type TokenMinter } from "./lib/jobs/potoken.ts";
+import {
+    checkToken,
+    poTokenGenerate,
+    type PoTokenSession,
+    type TokenMinter,
+} from "./lib/jobs/potoken.ts";
+import { invalidateVideoCache } from "./lib/helpers/youtubePlayerHandling.ts";
 import { USER_AGENT } from "bgutils";
 import { retry } from "@std/async";
 import type { HonoVariables } from "./lib/types/HonoVariables.ts";
@@ -49,6 +55,16 @@ const metrics = config.server.enable_metrics ? new Metrics() : undefined;
 
 let tokenMinter: TokenMinter | undefined;
 let innertubeClient: Innertube;
+let poTokenSession: PoTokenSession | undefined;
+let poTokenStartupInProgress = false;
+
+const installPoTokenSession = (session: PoTokenSession) => {
+    poTokenSession = session;
+    innertubeClient = session.innertubeClient;
+    tokenMinter = session.tokenMinter;
+    // Player responses cached under the previous token carry its `pot`
+    invalidateVideoCache();
+};
 let innertubeClientFetchPlayer = true;
 const innertubeClientOauthEnabled = config.youtube_session.oauth_enabled;
 const innertubeClientJobPoTokenEnabled =
@@ -86,21 +102,32 @@ if (!innertubeClientOauthEnabled) {
     if (innertubeClientJobPoTokenEnabled) {
         // Initialize tokenMinter in background to not block server startup
         console.log("[INFO] Starting PO token generation in background...");
+        poTokenStartupInProgress = true;
         retry(
             poTokenGenerate.bind(
                 poTokenGenerate,
                 config,
                 metrics,
             ),
-            { minTimeout: 1_000, maxTimeout: 60_000, multiplier: 5, jitter: 0 },
+            // Only a fraction of freshly generated tokens are good, so
+            // keep trying for a while (~20 minutes) instead of giving up
+            // after 5 attempts. The cron job takes over after that.
+            {
+                minTimeout: 1_000,
+                maxTimeout: 60_000,
+                multiplier: 5,
+                jitter: 0,
+                maxAttempts: 25,
+            },
         ).then((result) => {
-            innertubeClient = result.innertubeClient;
-            tokenMinter = result.tokenMinter;
+            installPoTokenSession(result);
             tokenMinterReadyResolve?.();
         }).catch((err) => {
             console.error("[ERROR] Failed to initialize PO token:", err);
             metrics?.potokenGenerationFailure.inc();
             tokenMinterReadyResolve?.();
+        }).finally(() => {
+            poTokenStartupInProgress = false;
         });
     } else {
         // If PO token is not enabled, resolve immediately
@@ -112,11 +139,41 @@ if (!innertubeClientOauthEnabled) {
         { backoffSchedule: [5_000, 15_000, 60_000, 180_000] },
         async () => {
             if (innertubeClientJobPoTokenEnabled) {
+                // The startup job is still looking for a good token
+                if (poTokenStartupInProgress) return;
+
+                // Keep the current token as long as it still works. A good
+                // token stays good, while most freshly generated ones are
+                // bad, so swapping every run causes outages (see #413).
+                const current = poTokenSession;
+                if (current && Date.now() < current.expiresAt) {
+                    try {
+                        await checkToken({
+                            instantiatedInnertubeClient:
+                                current.innertubeClient,
+                            config,
+                            integrityTokenBasedMinter: current.tokenMinter,
+                            metrics,
+                        });
+                        console.log(
+                            "[INFO] Current PO token is still valid, keeping it",
+                        );
+                        return;
+                    } catch {
+                        console.log(
+                            "[INFO] Current PO token failed revalidation, generating a new one",
+                        );
+                    }
+                } else if (current) {
+                    console.log(
+                        "[INFO] Current PO token is about to expire, generating a new one",
+                    );
+                }
+
                 try {
-                    ({ innertubeClient, tokenMinter } = await poTokenGenerate(
-                        config,
-                        metrics,
-                    ));
+                    installPoTokenSession(
+                        await poTokenGenerate(config, metrics),
+                    );
                 } catch (err) {
                     metrics?.potokenGenerationFailure.inc();
                     throw err;

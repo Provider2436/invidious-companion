@@ -57,11 +57,25 @@ function createMinter(worker: TokenGeneratorWorker) {
 
 export type TokenMinter = ReturnType<typeof createMinter>;
 
+export interface PoTokenSession {
+    innertubeClient: Innertube;
+    tokenMinter: TokenMinter;
+    // Epoch ms after which the integrity token behind the minter should
+    // be considered expired and a new one generated.
+    expiresAt: number;
+}
+
+// Used when GenerateIT doesn't report a TTL. Integrity tokens normally
+// last ~12h; be conservative.
+const DEFAULT_INTEGRITY_TOKEN_TTL_SECS = 6 * 60 * 60;
+// Regenerate this long before the reported expiry.
+const INTEGRITY_TOKEN_REFRESH_MARGIN_SECS = 15 * 60;
+
 // Adapted from https://github.com/LuanRT/BgUtils/blob/main/examples/node/index.ts
 export const poTokenGenerate = (
     config: Config,
     metrics: Metrics | undefined,
-): Promise<{ innertubeClient: Innertube; tokenMinter: TokenMinter }> => {
+): Promise<PoTokenSession> => {
     const { promise, resolve, reject } = Promise.withResolvers<
         Awaited<ReturnType<typeof poTokenGenerate>>
     >();
@@ -118,9 +132,16 @@ export const poTokenGenerate = (
                     const workerToKill = workers.shift();
                     workerToKill?.terminate();
                 }
+                const ttlSecs = parsedMessage.integrityTokenTtlSecs ??
+                    DEFAULT_INTEGRITY_TOKEN_TTL_SECS;
                 return resolve({
                     innertubeClient: instantiatedInnertubeClient,
                     tokenMinter: minter,
+                    expiresAt: Date.now() +
+                        Math.max(
+                                ttlSecs - INTEGRITY_TOKEN_REFRESH_MARGIN_SECS,
+                                60,
+                            ) * 1000,
                 });
             } catch (err) {
                 console.log("[WARN] Failed to get valid PO token, will retry", {
@@ -135,7 +156,45 @@ export const poTokenGenerate = (
     return promise;
 };
 
-async function checkToken({
+// A token has to work on this many different videos before it is accepted.
+// A single pass turned out to be too weak: bad tokens occasionally pass one
+// check and then break playback for everyone (see #413).
+const REQUIRED_PASSES = 2;
+// Stop after this many googlevideo rejections. Tokens are either good or bad
+// as a whole, so repeated 403s mean this token is bad and retrying other
+// videos only wastes time.
+const MAX_REJECTIONS = 2;
+// Upper bound on videos tried per validation (rejections + other errors).
+const MAX_VIDEOS = 6;
+
+/**
+ * Ask googlevideo for a small chunk from the middle of the stream.
+ *
+ * With a bad PO token googlevideo still serves roughly the first 60s of each
+ * adaptive stream and answers 403 for anything past that, so a HEAD request
+ * or a read from the start of the file can't tell a good token from a bad
+ * one. A HEAD on TV_SIMPLY adaptive URLs is also refused even when the token
+ * is fine. A Range GET that ends well past 60s of media is reliable on both
+ * counts.
+ */
+export async function probeMidStream(
+    fetchImpl: typeof fetch,
+    url: string,
+    contentLength: number,
+): Promise<number> {
+    // 75% into a 3-20 minute video is always past the ~60s free window
+    const start = Math.floor(contentLength * 0.75);
+    const end = Math.min(start + 1023, contentLength - 1);
+    const response = await fetchImpl(url, {
+        method: "GET",
+        headers: { range: `bytes=${start}-${end}` },
+    });
+    // We only care about the status, don't download anything else
+    await response.body?.cancel().catch(() => {});
+    return response.status;
+}
+
+export async function checkToken({
     instantiatedInnertubeClient,
     config,
     integrityTokenBasedMinter,
@@ -157,39 +216,33 @@ async function checkToken({
         });
 
         // Get all videos that have an id property and shuffle them randomly
-        const videos = searchResults.videos
+        const videoIds = searchResults.videos
             .filter((video) =>
                 video.type === "Video" && "id" in video && video.id
             )
+            .map((video) => ("id" in video ? video.id : "") as string)
+            .filter((id) => id)
             .map((value) => ({ value, sort: Math.random() }))
             .sort((a, b) => a.sort - b.sort)
             .map(({ value }) => value);
 
-        if (videos.length === 0) {
+        if (videoIds.length === 0) {
             throw new Error("No videos with valid IDs found in search results");
         }
 
-        // Try up to 3 random videos to validate the token
-        const maxAttempts = Math.min(3, videos.length);
+        let passes = 0;
+        let rejections = 0;
+        const maxAttempts = Math.min(MAX_VIDEOS, videoIds.length);
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
-            const video = videos[attempt];
-
+            const videoId = videoIds[attempt];
             try {
-                // Type guard to ensure video has an id property
-                if (!("id" in video) || !video.id) {
-                    console.log(
-                        `[WARN] Video at index ${attempt} has no valid ID, trying next video`,
-                    );
-                    continue;
-                }
-
                 console.log(
-                    `[INFO] Validating PO token with video: ${video.id}`,
+                    `[INFO] Validating PO token with video: ${videoId}`,
                 );
 
                 const youtubePlayerResponseJson = await youtubePlayerParsing({
                     innertubeClient: instantiatedInnertubeClient,
-                    videoId: video.id,
+                    videoId,
                     config,
                     tokenMinter: integrityTokenBasedMinter,
                     metrics,
@@ -202,48 +255,49 @@ async function checkToken({
                 );
 
                 const validFormat = videoInfo.streaming_data
-                    ?.adaptive_formats[0];
-                if (!validFormat) {
+                    ?.adaptive_formats.find((format) =>
+                        format.url && format.content_length
+                    );
+                if (!validFormat?.url || !validFormat.content_length) {
                     console.log(
-                        `[WARN] No valid format found for video ${video.id}, trying next video`,
+                        `[WARN] No usable adaptive format for video ${videoId}, trying next video`,
                     );
                     continue;
                 }
 
-                const result = await fetchImpl(validFormat?.url, {
-                    method: "HEAD",
-                });
+                const status = await probeMidStream(
+                    fetchImpl,
+                    validFormat.url,
+                    validFormat.content_length,
+                );
 
-                if (result.status !== 200) {
+                if (status === 206 || status === 200) {
+                    passes++;
                     console.log(
-                        `[WARN] Got status ${result.status} for video ${video.id}, trying next video`,
+                        `[INFO] PO token passed with video ${videoId} (${passes}/${REQUIRED_PASSES})`,
                     );
-                    continue;
+                    if (passes >= REQUIRED_PASSES) {
+                        console.log(
+                            "[INFO] Successfully validated PO token",
+                        );
+                        return; // Success
+                    }
                 } else {
+                    rejections++;
                     console.log(
-                        `[INFO] Successfully validated PO token with video: ${video.id}`,
+                        `[WARN] Got status ${status} for mid-stream read of video ${videoId} (${rejections}/${MAX_REJECTIONS} rejections)`,
                     );
-                    return; // Success
+                    if (rejections >= MAX_REJECTIONS) break;
                 }
             } catch (err) {
-                const videoId = ("id" in video && video.id)
-                    ? video.id
-                    : "unknown";
                 console.log(
                     `[WARN] Failed to validate with video ${videoId}:`,
                     { err },
                 );
-                if (attempt === maxAttempts - 1) {
-                    throw new Error(
-                        "Failed to validate PO token with any available videos",
-                    );
-                }
-                continue;
             }
         }
-        // If we reach here, all attempts failed without throwing an exception
         throw new Error(
-            "Failed to validate PO token: all validation attempts returned non-200 status codes",
+            `Failed to validate PO token: ${passes}/${REQUIRED_PASSES} videos passed, ${rejections} rejected by googlevideo`,
         );
     } catch (err) {
         console.log("Failed to validate PO token using search method", { err });

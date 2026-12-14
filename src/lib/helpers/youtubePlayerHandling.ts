@@ -19,6 +19,17 @@ const { youtubePlayerReq } = await import(youtubePlayerReqLocation);
 import type { Config } from "./config.ts";
 import { getKv } from "./kv.ts";
 
+// Cached player responses contain stream URLs with the PO token (`pot`)
+// baked in. When a new token is installed, entries cached under the old one
+// must not be served anymore, otherwise a video opened while a bad token was
+// active stays broken until the cache entry expires (up to 1h). The
+// generation is part of the cache key; old entries simply expire.
+let videoCacheGeneration = crypto.randomUUID();
+
+export const invalidateVideoCache = () => {
+    videoCacheGeneration = crypto.randomUUID();
+};
+
 export const youtubePlayerParsing = async ({
     innertubeClient,
     videoId,
@@ -36,9 +47,13 @@ export const youtubePlayerParsing = async ({
 }): Promise<object> => {
     const cacheEnabled = overrideCache ? false : config.cache.enabled;
     const kv = await getKv(config);
+    // Captured now so a response fetched with an old token is never stored
+    // under a newer generation.
+    const cacheKeyGeneration = videoCacheGeneration;
 
-    const videoCached = (await kv.get(["video_cache", videoId]))
-        .value as Uint8Array;
+    const videoCached =
+        (await kv.get(["video_cache", cacheKeyGeneration, videoId]))
+            .value as Uint8Array;
 
     if (videoCached != null && cacheEnabled) {
         return JSON.parse(new TextDecoder().decode(decompress(videoCached)));
@@ -144,7 +159,7 @@ export const youtubePlayerParsing = async ({
             if (cacheEnabled) {
                 (async () => {
                     await kv.set(
-                        ["video_cache", videoId],
+                        ["video_cache", cacheKeyGeneration, videoId],
                         compress(
                             new TextEncoder().encode(
                                 JSON.stringify(videoOnlyNecessaryInfo),

@@ -4,7 +4,7 @@ import { z } from "zod";
 import { Config, ConfigSchema } from "../helpers/config.ts";
 import { BG, buildURL, GOOG_API_KEY, USER_AGENT } from "bgutils";
 import type { WebPoSignalOutput } from "bgutils";
-import { JSDOM } from "jsdom";
+import { JSDOM, ResourceLoader, VirtualConsole } from "jsdom";
 import { Innertube } from "youtubei.js";
 import { PLAYER_ID } from "../../constants.ts";
 let getFetchClientLocation = "getFetchClient";
@@ -52,6 +52,8 @@ const OutputInitialiseSchema = z.object({
     type: z.literal("initialised"),
     sessionPoToken: z.string(),
     visitorData: z.string(),
+    // Lifetime of the integrity token reported by GenerateIT, if any
+    integrityTokenTtlSecs: z.number().optional(),
 }).strict();
 
 const OutputContentTokenSchema = z.object({
@@ -96,6 +98,7 @@ if (isWorker) {
                     sessionPoToken,
                     visitorData,
                     generatedMinter,
+                    integrityTokenTtlSecs,
                 } = await setup({
                     fetchImpl,
                     innertubeClientCookies:
@@ -106,6 +109,7 @@ if (isWorker) {
                     type: "initialised",
                     sessionPoToken,
                     visitorData,
+                    integrityTokenTtlSecs,
                 });
             } catch (err) {
                 postMessage({ type: "error", error: err });
@@ -153,12 +157,39 @@ async function setup(
         throw new Error("Could not get visitor data");
     }
 
+    // jsdom has no Canvas API without the native `canvas` npm package, so
+    // `HTMLCanvasElement.prototype.getContext()` returns null and jsdom
+    // reports a "Not implemented" error to the console every time BotGuard
+    // probes it. This is harmless (the canvas check isn't enforced), so we
+    // filter that one message out and still forward every other jsdom error.
+    const virtualConsole = new VirtualConsole();
+    virtualConsole.sendTo(console, { omitJSDOMErrors: true });
+    virtualConsole.on("jsdomError", (error: Error & { detail?: unknown }) => {
+        if (
+            error.message.startsWith(
+                "Not implemented: HTMLCanvasElement.prototype.getContext",
+            )
+        ) {
+            return;
+        }
+        console.error(error.stack, error.detail);
+    });
+
+    // jsdom ignores the top-level `userAgent` option (it moved to
+    // ResourceLoader), which left navigator.userAgent as
+    // "Mozilla/5.0 (linux) ... jsdom/26.1.0" for BotGuard to see. Set it
+    // through a ResourceLoader that never fetches anything, so jsdom keeps
+    // not loading subresources, as with the default loader.
+    const resourceLoader = new ResourceLoader({ userAgent: USER_AGENT });
+    resourceLoader.fetch = () => null;
+
     const dom = new JSDOM(
         '<!DOCTYPE html><html lang="en"><head><title></title></head><body></body></html>',
         {
             url: "https://www.youtube.com/",
             referrer: "https://www.youtube.com/",
-            userAgent: USER_AGENT,
+            resources: resourceLoader,
+            virtualConsole,
         },
     );
 
@@ -169,11 +200,19 @@ async function setup(
         origin: dom.window.origin,
     });
 
-    if (!Reflect.has(globalThis, "navigator")) {
-        Object.defineProperty(globalThis, "navigator", {
-            value: dom.window.navigator,
-        });
-    }
+    // Always replace the navigator. Recent Deno versions expose a native
+    // `navigator` in workers, so the old `if (!Reflect.has(globalThis,
+    // "navigator"))` guard never ran and BotGuard fingerprinted Deno's
+    // navigator ("Deno/x.y.z") instead of the browser-like one from JSDOM.
+    // This is the most likely cause of PO tokens that googlevideo only
+    // honours for the first ~60s of each adaptive stream
+    // (iv-org/invidious-companion#413).
+    // Defining an own property on globalThis shadows Deno's getter.
+    Object.defineProperty(globalThis, "navigator", {
+        value: dom.window.navigator,
+        configurable: true,
+        writable: true,
+    });
 
     const challengeResponse = await innertubeClient.getAttestationChallenge(
         "ENGAGEMENT_TYPE_UNBOUND",
@@ -193,12 +232,6 @@ async function setup(
         new Function(interpreterJavascript)();
     } else throw new Error("Could not load VM");
 
-    // Botguard currently surfaces a "Not implemented" error here, due to the environment
-    // not having a valid Canvas API in JSDOM. At the time of writing, this doesn't cause
-    // any issues as the Canvas check doesn't appear to be an enforced element of the checks
-    console.log(
-        '[INFO] the "Not implemented: HTMLCanvasElement.prototype.getContext" error is normal. Please do not open a bug report about it.',
-    );
     const botguard = await BG.BotGuardClient.create({
         program: challengeResponse.bg_challenge.program,
         globalName: challengeResponse.bg_challenge.global_name,
@@ -234,9 +267,15 @@ async function setup(
         visitorData,
     );
 
+    // GenerateIT answers [integrityToken, estimatedTtlSecs, ...]
+    const integrityTokenTtlSecs = typeof integrityTokenBody[1] === "number"
+        ? integrityTokenBody[1]
+        : undefined;
+
     return {
         sessionPoToken,
         visitorData,
         generatedMinter: integrityTokenBasedMinter,
+        integrityTokenTtlSecs,
     };
 }
