@@ -4,14 +4,14 @@ name: Build and Push Docker Image
 on:
   push:
     branches:
-      - master  # Trigger on pushes to master branch
+      - '**'  # Every branch: master gets `latest`, other branches get their own tag
     tags:
       - '[0-9]+.[0-9]+.[0-9]+'  # Trigger on semantic version tags
     paths-ignore:
       - '.gitignore'
       - 'LICENSE'
       - 'README.md'
-      - 'docker-compose.yml'
+      - 'docker-compose.yaml'
       - 'grafana_dashboard.json'
   workflow_dispatch:  # Allow manual triggering of the workflow
 
@@ -20,37 +20,46 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Define environment variables used throughout the workflow
+# Push to the GitHub Container Registry of whoever owns this repository
+# (ghcr.io/<owner>/<repo>), so forks can publish without Quay credentials.
 env:
-  REGISTRY: quay.io
-  IMAGE_NAME: invidious/invidious-companion
+  REGISTRY: ghcr.io
 
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+
+    # GITHUB_TOKEN needs write access to packages to push to ghcr.io
+    permissions:
+      contents: read
+      packages: write
 
     steps:
       # Step 1: Check out the repository code
       - name: Checkout code
         uses: actions/checkout@v7
 
-      # Step 2: Set up QEMU for multi-architecture builds
+      # Step 2: ghcr.io image names must be lowercase, GitHub usernames may not be
+      - name: Compute image name
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      # Step 3: Set up QEMU for multi-architecture builds
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
 
-      # Step 3: Set up Docker Buildx for enhanced build capabilities
+      # Step 4: Set up Docker Buildx for enhanced build capabilities
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      # Step 4: Authenticate with Quay.io registry
-      - name: Log in to Quay.io
+      # Step 5: Authenticate with ghcr.io using the workflow's own token
+      - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
-          username: ${{ secrets.QUAY_USERNAME }}
-          password: ${{ secrets.QUAY_PASSWORD }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Step 5: Extract metadata for Docker image tagging and labeling
+      # Step 6: Extract metadata for Docker image tagging and labeling
       - name: Extract metadata for Docker
         id: meta
         uses: docker/metadata-action@v6
@@ -61,13 +70,11 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
-            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', 'master') }}
-            type=sha,format=short,prefix={{date 'YYYY.MM.DD'}}-,enable=${{ github.ref == format('refs/heads/{0}', 'master') }}
-          # Define labels
-          labels: |
-            quay.expires-after=12w
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch,enable=${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+            type=sha,format=short,prefix={{date 'YYYY.MM.DD'}}-,enable=${{ github.ref_type == 'branch' }}
 
-      # Step 6: Build and push the Docker image
+      # Step 7: Build and push the Docker image
       - name: Build and push Docker image
         uses: docker/build-push-action@v7
         with:
