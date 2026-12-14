@@ -67,47 +67,65 @@ export const youtubePlayerReq = async (
     if (
         !innertubeClientOauthEnabled &&
         youtubePlayerResponse.data.streamingData &&
-        youtubePlayerResponse.data.streamingData.adaptiveFormats[0].url ===
+        youtubePlayerResponse.data.streamingData.adaptiveFormats?.[0]?.url ===
             undefined
     ) {
         console.log(
             "[WARNING] No URLs found for adaptive formats. Falling back to other YT clients.",
         );
+        // VISIONOS first: since 2026-12-07 googlevideo may answer 403 after
+        // the first ~1 MB of TV_SIMPLY, ANDROID_VR and IOS URLs (with or
+        // without a `pot`), while VISIONOS URLs are served in full.
         const innertubeClientsTypeFallback = [
+            "VISIONOS",
             "TV_SIMPLY",
             "ANDROID_VR",
             "MWEB",
         ];
 
-        for await (const innertubeClientType of innertubeClientsTypeFallback) {
+        // deno-lint-ignore no-explicit-any
+        const hasUrl = (format: any) =>
+            Boolean(format?.url || format?.signatureCipher);
+        const streamingData = youtubePlayerResponse.data.streamingData;
+        let adaptiveFormatsFound = false;
+        let formatsFound = false;
+
+        // Take adaptive formats from the first client that has them. VISIONOS
+        // has no muxed formats (itag 18), which Invidious still uses for
+        // downloads and non-DASH playback via /latest_version, so keep
+        // going until some client provides those too.
+        for (const innertubeClientType of innertubeClientsTypeFallback) {
             console.log(
                 `[WARNING] Trying fallback YT client ${innertubeClientType}`,
             );
-            const youtubePlayerResponseFallback = await callWatchEndpoint(
+            const fallbackStreamingData = (await callWatchEndpoint(
                 videoId,
                 innertubeClient,
                 innertubeClientType,
                 contentPoToken,
-            );
+            )).data.streamingData;
+
             if (
-                youtubePlayerResponseFallback.data.streamingData && (
-                    youtubePlayerResponseFallback.data.streamingData
-                        .adaptiveFormats[0].url ||
-                    youtubePlayerResponseFallback.data.streamingData
-                        .adaptiveFormats[0].signatureCipher
-                )
+                !adaptiveFormatsFound &&
+                hasUrl(fallbackStreamingData?.adaptiveFormats?.[0])
             ) {
-                const fallbackFormats =
-                    youtubePlayerResponseFallback.data.streamingData.formats;
-                if (fallbackFormats?.length) {
-                    youtubePlayerResponse.data.streamingData.formats =
-                        fallbackFormats;
-                }
-                youtubePlayerResponse.data.streamingData.adaptiveFormats =
-                    youtubePlayerResponseFallback.data.streamingData
-                        .adaptiveFormats;
-                break;
+                streamingData.adaptiveFormats =
+                    fallbackStreamingData.adaptiveFormats;
+                adaptiveFormatsFound = true;
             }
+            if (
+                !formatsFound && hasUrl(fallbackStreamingData?.formats?.[0])
+            ) {
+                streamingData.formats = fallbackStreamingData.formats;
+                formatsFound = true;
+            }
+            if (adaptiveFormatsFound && formatsFound) break;
+        }
+
+        // The original client's muxed formats have no URLs and would make
+        // deciphering fail, so drop them if no fallback client had any.
+        if (!formatsFound) {
+            streamingData.formats = [];
         }
     }
 
